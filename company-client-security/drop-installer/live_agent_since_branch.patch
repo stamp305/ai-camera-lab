@@ -1,0 +1,156 @@
+--- /tmp/wip_old.py	2026-12-02 09:32:19
++++ /Users/puriphat.bu/Desktop/AICamera-Security-drop/files/live_agent.py	2026-12-02 09:31:56
+@@ -38,9 +38,14 @@
+ 
+ logger = logging.getLogger(__name__)
+ 
+-# NVR and shop-uplink budget: a 4x4 grid of sub-streams (~0.5 Mbps each), but at most
+-# MAX_MAIN full pictures (1x1 view and playback, ~2-4 Mbps each) at a time.
+-MAX_STREAMS = int(os.getenv("AICAM_LIVE_MAX_STREAMS", "16"))
++# What the shop's uplink and the machine can carry. The limit is the load, not a count of
++# pictures: each stream costs what its picture costs (KBPS below, +25% for what ffmpeg and
++# the transport add on top), and the total may not pass MAX_KBPS (12 Mbit/s: a 4x4 grid of
++# sub-streams, or 30 keyframe stills). MAX_STREAMS only stops a runaway number of ffmpeg
++# processes. At most MAX_MAIN full pictures (1x1 view and playback) at a time.
++MAX_STREAMS = int(os.getenv("AICAM_LIVE_MAX_STREAMS", "32"))
++MAX_KBPS = int(os.getenv("AICAM_LIVE_MAX_KBPS", "12000"))
++COST_OVERHEAD = 1.25
+ MAX_MAIN = int(os.getenv("AICAM_LIVE_MAX_MAIN", "2"))
+ MAX_PB_GRID = int(os.getenv("AICAM_LIVE_MAX_PB_GRID", "4"))     # 2x2 playback decodes 2.5K each
+ MAX_SECONDS = 30 * 60
+@@ -54,6 +59,7 @@
+ 
+ _lock = threading.Lock()
+ _streams: dict[str, dict] = {}
++_cancelled: dict[str, float] = {}  # sid -> when stop() came for a stream that was still starting (or not yet seen)
+ _codec_cache: dict[tuple, str] = {}
+ _ended: dict[str, dict] = {}       # last few ended streams (scrubbed), for status
+ _watchdog_started = False
+@@ -307,6 +313,39 @@
+ 
+ 
+ _days_cache: dict[tuple, tuple[float, list]] = {}
++
++
++def _nvr_session():
++    """A requests session for talking to ONE NVR on the shop's LAN. Some NVRs send every request to
++    HTTPS (a redirect from port 80) with a certificate they signed themselves and only the
++    TLS 1.2 suites that use plain RSA key exchange (AES-GCM, no forward secrecy), which Python
++    leaves out of its default list. For the sessions made here (and never anywhere else) the
++    HTTPS side accepts that: still TLS 1.2 or newer, the NVR's own certificate is not checked
++    (it cannot be: nobody signed it) and those suites are added to the list. The login is HTTP
++    digest, so the password is not sent as such on either scheme."""
++    import ssl
++    import warnings
++    import requests
++    from requests.adapters import HTTPAdapter
++
++    class _NvrAdapter(HTTPAdapter):
++        def init_poolmanager(self, *args, **kwargs):
++            ctx = ssl.create_default_context()
++            ctx.check_hostname = False
++            ctx.verify_mode = ssl.CERT_NONE
++            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
++            try:
++                ctx.set_ciphers("DEFAULT:AES256-GCM-SHA384:AES128-GCM-SHA256")
++            except ssl.SSLError:
++                pass
++            kwargs["ssl_context"] = ctx
++            super().init_poolmanager(*args, **kwargs)
++
++    warnings.filterwarnings("ignore", message="Unverified HTTPS request")
++    s = requests.Session()
++    s.verify = False                       # the context above decides; this keeps requests from overriding it
++    s.mount("https://", _NvrAdapter())
++    return s
+ _MONTH_RE = re.compile(r"^(\d{4})-(\d{2})$")
+ 
+ 
+@@ -319,7 +358,7 @@
+     from data_service.configs.crypto_util import decrypt_password
+     row = _nvr(camera, channel)
+     base = f"http://{row['ip']}:{NVR_HTTP_PORT}/cgi-bin/mediaFileFind.cgi"
+-    s = requests.Session()
++    s = _nvr_session()
+     s.auth = HTTPDigestAuth(row["username"] or "", decrypt_password(row["password"] or ""))
+     files: list[tuple[str, str]] = []
+     obj = None
+@@ -640,17 +679,23 @@
+     if transport == "webrtc" and not _ffmpeg_caps(ffmpeg)[1]:
+         raise LiveError("no_whip")              # this ffmpeg is older than 8: socket transport only
+     scheme, host = _media_host(origin) if transport == "webrtc" else ("", "")
++    kind = ("reverse" if direction == "rev" else "fast") if fast else (cls if cls in ("grid", "still", "sub") else "main")
++    cost = int(int(KBPS[kind].rstrip("k")) * COST_OVERHEAD)
+     with _lock:
+         _reap_locked()
+         if sid in _streams:
+             raise LiveError("duplicate")
++        if _cancelled.pop(sid, None) is not None:
++            raise LiveError("cancelled")           # the admin already took this one back
+         if len(_streams) >= MAX_STREAMS:
+             raise LiveError("too_many_streams")
++        if sum(e.get("cost", 0) for e in _streams.values()) + cost > MAX_KBPS:
++            raise LiveError("uplink_budget")
+         if cls == "main" and sum(1 for e in _streams.values() if e.get("cls") == "main") >= MAX_MAIN:
+             raise LiveError("too_many_main")
+         if cls == "grid" and sum(1 for e in _streams.values() if e.get("cls") == "grid") >= MAX_PB_GRID:
+             raise LiveError("too_many_playback")
+-        _streams[sid] = {"starting": True, "cls": cls}   # hold the slot while ffmpeg starts
++        _streams[sid] = {"starting": True, "cls": cls, "cost": cost}   # hold the slot while ffmpeg starts
+ 
+     list_path = None
+     head = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", os.getenv("AICAM_LIVE_FFMPEG_LOG", "warning")]
+@@ -712,7 +757,7 @@
+         raise LiveError("start_failed")
+ 
+     entry = {"proc": proc, "list": list_path, "deadline": time.monotonic() + seconds,
+-             "camera": camera, "channel": channel, "mode": mode, "subtype": subtype, "cls": cls, "err": "",
++             "camera": camera, "channel": channel, "mode": mode, "subtype": subtype, "cls": cls, "cost": cost, "err": "",
+              "stop": threading.Event(), "producer": None, "origin": origin, "transport": transport}
+     threading.Thread(target=_drain_stderr, args=(proc, entry), daemon=True).start()
+     if transport == "socket":
+@@ -721,10 +766,17 @@
+         threading.Thread(target=_reverse_feed, args=(entry, camera, channel, begin, end, speed),
+                          name="live-reverse-feed", daemon=True).start()
+     with _lock:
+-        _streams[sid] = entry
++        taken_back = _cancelled.pop(sid, None) is not None    # stop() came while ffmpeg was starting
++        if not taken_back:
++            _streams[sid] = entry
++        used = sum(e.get("cost", 0) for e in _streams.values())
++    if taken_back:
++        _kill(entry)
++        logger.info(f"[LIVE] start {sid[:8]} cancelled while starting")
++        raise LiveError("cancelled")
+     _ensure_watchdog()
+     logger.info(f"[LIVE] start {sid[:8]} ch{channel} sub{subtype} {mode} {direction} x{speed} "
+-                f"{'transcode' if transcode else 'copy'} {transport} ({len(_streams)}/{MAX_STREAMS})")
++                f"{'transcode' if transcode else 'copy'} {transport} ({len(_streams)}/{MAX_STREAMS}, {used}/{MAX_KBPS} kbit/s)")
+     return {"ok": True, "codec": codec, "transcode": transcode, "speed": speed, "direction": direction,
+             "transport": transport}
+ 
+@@ -871,8 +923,13 @@
+ def stop(sid: str, why: str = "stop") -> bool:
+     with _lock:
+         entry = _streams.pop(sid, None)
+-    if not entry or entry.get("starting"):
+-        return False
++        if entry is None or entry.get("starting"):
++            # Still starting (its ffmpeg is not up yet), or the start has not been seen yet:
++            # remember it, so the start ends itself instead of running for the full 30 minutes.
++            if len(_cancelled) > 200:
++                _cancelled.clear()
++            _cancelled[sid] = time.monotonic()
++            return False
+     _kill(entry)
+     logger.info(f"[LIVE] stop {sid[:8]} ({why})")
+     return True
+@@ -928,7 +985,7 @@
+ 
+ def on_live_cameras(data):  # pragma: no cover - thin wrapper
+     try:
+-        return {"ok": True, "cameras": list_cameras(), "max_streams": MAX_STREAMS, "max_main": MAX_MAIN,
++        return {"ok": True, "cameras": list_cameras(), "max_streams": MAX_STREAMS, "max_kbps": MAX_KBPS, "max_main": MAX_MAIN,
+                 "store": store_info()}
+     except Exception as exc:
+         logger.warning(f"[LIVE] camera list failed: {type(exc).__name__}")
