@@ -1,0 +1,5 @@
+{
+  "nvrs": [
+    {"name": "ตัวอย่าง NVR 1", "location": "สาขาตัวอย่าง", "host": "192.0.2.10", "user": "USER", "password": "PASSWORD"}
+  ]
+}

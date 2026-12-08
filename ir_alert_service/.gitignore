@@ -1,0 +1,12 @@
+# this machine's own files: NVR logins, the branch's Device Key, its settings, pictures and work folders
+cameras.json
+cameras.txt
+config.json
+device.env
+.venv/
+wheels/
+demo_out/
+fake_out/
+work/
+__pycache__/
+*.zip

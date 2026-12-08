@@ -1,0 +1,34 @@
+{
+  "cameras_file": "cameras.json",
+  "work_dir": "~/ir_alert_work",
+  "keep_days": 2,
+  "window": {
+    "start": "22:00",
+    "hours": 8,
+    "every_min": 10
+  },
+  "days": null,
+  "report_codes": [
+    "stuck_color_dark",
+    "ir_dark",
+    "ir_weak"
+  ],
+  "not_reported": [],
+  "report_lit_cameras": false,
+  "channels": {},
+  "ignore": {
+    "192.0.2.10": [
+      14,
+      15,
+      16
+    ]
+  },
+  "api": {
+    "url": "https://app.advice.th/ai-camera/api/ir-check"
+  },
+  "send": {
+    "day": "mon",
+    "at": "07:00",
+    "jitter_min": 30
+  }
+}
